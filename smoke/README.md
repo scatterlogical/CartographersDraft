@@ -14,3 +14,6 @@ After the automatic screenshots, write commands to run/actions and create an emp
 run/go file to dispatch them. Wait for a new frame between UI state changes.
 Supported commands are click X Y, click X Y ENDX ENDY, map, close, shot NAME and quit.
 Coordinates are scaled GUI units. Clicks simulate NeoForge press and release events.
+
+For GUI checks use scale N (2, 3 or 4), pointer X Y (physical pixels) and key K
+(GLFW key number). Four-coordinate clicks also dispatch a drag event.

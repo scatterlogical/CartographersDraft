@@ -20,27 +20,45 @@ import journeymap.client.ui.fullscreen.Fullscreen;
 import static org.lwjgl.glfw.GLFW.*;
 import static plotter.Geometry.*;
 import static plotter.Plans.*;
+import static plotter.Panel.*;
+import java.util.function.IntConsumer;
 
 @Mod(value = "cartographersdraft", dist = Dist.CLIENT)
 public final class Draft {
-    private static final int[] COLORS = {
+    static final int[] COLORS = {
         0x42e2d4, 0x77da65, 0xffca54, 0xfa864a, 0xe95463, 0xd688ff, 0x639fff, 0xffffff, 0x292336
     };
     private final Map<Path, Plans> documents = new HashMap<>();
-    private final List<Button> buttons = new ArrayList<>();
+    final Panel ui = new Panel();
+    final DraftWindow window = new DraftWindow(this);
+    final Preferences prefs = new Preferences(Path.of("config", "cartographersdraft.properties"));
+    private final Set<Point> footprint = new HashSet<>();
     private final Set<Point> preview = new HashSet<>();
-    private final Minecraft game = Minecraft.getInstance();
-    private Plans plans, world;
+    final Minecraft game = Minecraft.getInstance();
+    Plans plans, world;
     private View view;
-    private boolean editing, grid = true, pan, captured;
-    private int color = COLORS[0], brush = 1;
-    private Tool tool = Tool.Pen, gesture;
-    private Point start, last, cursor, labelPoint;
-    private Selection selection;
-    private String typing, message = "";
-    private long expires;
-    private double panelScale;
-    private int panelY;
+    boolean editing, pan, captured, hidden, space;
+    int layerScroll, rowStart, rows = 4, right, rowDrag = -1, stampScroll;
+    private long lastClick;
+    Layer clicked, isolated;
+    Selection clipboard;
+    Route curve;
+    private int handle = -1, grabX, grabZ;
+    Point anchor, corner;
+    boolean moving, picker, library;
+    String prompt;
+    int custom;
+    int sliderStart, sliderLength, minimum, maximum, sliderValue;
+    IntConsumer slide;
+    boolean opacityDrag;
+    private int button;
+    private long nextSave;
+    Tool tool = prefs.tool, gesture;
+    Point start, last, cursor, labelPoint;
+    Selection selection;
+    String typing, message = "";
+    long expires;
+
     private Path folder;
     private Object level;
     private long retry;
@@ -54,6 +72,8 @@ public final class Draft {
         bus.addListener(this::scroll);
         bus.addListener(this::release);
         bus.addListener(this::key);
+        bus.addListener(this::keyUp);
+        bus.addListener(this::worldKey);
         bus.addListener(this::character);
         bus.addListener(this::close);
         bus.addListener(this::tick);
@@ -64,13 +84,17 @@ public final class Draft {
     }
 
     interface Action { void run() throws IOException; }
-    record Button(int x, int y, int width, String text, boolean active, int swatch, Action action) {
-        boolean contains(double mx, double my) {
-            return mx >= x && my >= y && mx < x + width && my < y + 13;
+    private void worldKey(InputEvent.Key event) {
+        if (event.getKey() == GLFW_KEY_F8 && event.getAction() == GLFW_RELEASE) hidden = false;
+        if (game.screen != null || world == null || event.getAction() != GLFW_PRESS) return;
+        if (event.getKey() == GLFW_KEY_F8) hidden = true;
+        if (quill() && stamp() != null) {
+            if (event.getKey() == GLFW_KEY_LEFT_BRACKET) selection.transform(true);
+            if (event.getKey() == GLFW_KEY_RIGHT_BRACKET) selection.transform(false);
         }
     }
 
-    private void show(String value) {
+    void show(String value) {
         message = value;
         expires = System.currentTimeMillis() + 3500;
     }
@@ -103,6 +127,10 @@ public final class Draft {
             retry = 0;
             reset();
         }
+        if (world != null && world.sampled && System.currentTimeMillis() > nextSave) {
+            nextSave = System.currentTimeMillis() + 5000;
+            attempt(world::save);
+        }
         if (!game.options.keyUse.isDown()) quillDown = false;
         if (level == null || game.player == null || world != null || System.currentTimeMillis() < retry) return;
         retry = System.currentTimeMillis() + 2000;
@@ -116,7 +144,7 @@ public final class Draft {
     }
 
     private void logout(ClientPlayerNetworkEvent.LoggingOut event) {
-        for (Plans document : documents.values()) if (document.dirty) attempt(document::save);
+        for (Plans document : documents.values()) if (document.dirty || document.sampled) attempt(document::save);
         documents.values().removeIf(document -> !document.dirty);
         level = folder = null;
         world = plans = null;
@@ -126,17 +154,24 @@ public final class Draft {
     private void reset() {
         cancel();
         editing = pan = false;
-        buttons.clear();
+        hidden = space = false;
+        isolated = null;
+        ui.hits.clear();
         plans = null;
     }
 
     private void close(ScreenEvent.Closing event) {
         if (event.getScreen() instanceof Fullscreen) {
-            if (plans != null) attempt(plans::save);
+            if (plans != null && (editing || plans.dirty || plans.sampled)) attempt(plans::save);
+            attempt(prefs::save);
+            space = false;
             editing = false;
+            isolated = null;
+            curve = null;
+            picker = library = false;
             typing = null;
             stopStroke();
-            if (selection != null && selection.move) cancel();
+            if (stamp() == null) cancel();
         }
     }
 
@@ -174,14 +209,14 @@ public final class Draft {
             show("No mark on " + layer.name);
             return;
         }
-        if (erase && layer.height != pos.getY()) {
+        if (erase && !layer.terrain && layer.height != pos.getY()) {
             show("Aim at Y " + layer.height + " to erase on this layer");
             return;
         }
         var pattern = stamp();
         attempt(() -> world.edit(() -> {
             Layer target = layer;
-            if (layer.height != pos.getY() && !layer.cells.isEmpty()) {
+            if (!layer.terrain && layer.height != pos.getY() && !layer.cells.isEmpty()) {
                 target = new Layer("Quill Y " + pos.getY());
                 world.add(target);
             }
@@ -189,14 +224,15 @@ public final class Draft {
             target.project = true;
             if (erase) target.cells.remove(point);
             else if (pattern != null) pattern.place(target, point);
-            else target.cells.put(point, new Ink(color, ""));
+            else target.cells.put(point, new Ink(prefs.color, ""));
         }));
     }
 
     private void project(RenderLevelStageEvent event) {
         if (world == null || level != game.level || game.level == null) return;
         var target = quill() && game.screen == null ? aim() : null;
-        Ghosts.render(event, world, target, stamp(), color, game.player != null && game.player.isShiftKeyDown());
+        Ghosts.render(event, world, target, stamp(), prefs,
+            game.player != null && game.player.isShiftKeyDown(), hidden);
     }
 
     private void hud(RenderGuiEvent.Post event) {
@@ -204,59 +240,113 @@ public final class Draft {
         var pos = aim();
         String action = game.player.isShiftKeyDown() ? "Erase" : stamp() == null ? "Mark" : "Stamp";
         String info = action + " | " + world.current().name + (pos == null ? "" : " | " + pos.toShortString());
+        if (stamp() != null) info += " | [ Turn   ] Mirror";
         if (System.currentTimeMillis() < expires) info = message;
         event.getGuiGraphics().drawCenteredString(game.font, info, game.getWindow().getGuiScaledWidth() / 2,
             game.getWindow().getGuiScaledHeight() - 65, 0xff87ffdf);
     }
 
     private boolean writable(Layer layer) {
-        if (layer.visible && !layer.locked) return true;
+        if (shown(layer) && !layer.locked) return true;
         show("Show and unlock the layer first");
         return false;
     }
 
     private void stopStroke() {
-        start = last = null;
+        start = last = corner = null;
+        window.dragging = false;
+        slide = null;
+        moving = opacityDrag = false;
+        handle = rowDrag = -1;
         gesture = null;
         captured = false;
         preview.clear();
     }
 
-    private void cancel() {
+    void cancel() {
         stopStroke();
+        curve = null;
+        picker = library = false;
         selection = null;
-        if (tool == Tool.Stamp) tool = Tool.Pen;
+        if (tool == Tool.Stamp) tool = prefs.tool;
         labelPoint = null;
         typing = null;
     }
 
-    private void history(boolean forward) throws IOException {
+    void history(boolean forward) throws IOException {
         cancel();
+        isolated = null;
         plans.history(forward);
+        reveal();
     }
 
-    private void select(Tool chosen) {
+    void select(Tool chosen) {
         cancel();
-        tool = chosen;
+        tool = prefs.tool = chosen;
         pan = false;
     }
 
+    private void paint(Set<Point> points, boolean erase) throws IOException {
+        Layer layer = plans.current();
+        if (!writable(layer) || points.isEmpty()) return;
+        Ink ink = new Ink(prefs.color, "");
+        plans.edit(() -> {
+            for (Point point : points) {
+                if (erase) layer.cells.remove(point);
+                else layer.cells.put(point, ink);
+            }
+        });
+    }
+
+    void fitCurve() {
+        preview.clear();
+        try {
+            curve.trace(preview, prefs.brush, prefs.roadEdges ? Route.offsets(prefs.offsets) : new int[0], true);
+        } catch (IllegalArgumentException failure) {
+            preview.clear();
+            show(failure.getMessage());
+        }
+    }
+
+    void applyCurve() throws IOException {
+        if (curve == null || preview.isEmpty() || !writable(plans.current())) return;
+        paint(preview, false);
+        cancel();
+    }
+
     private void stroke(Point point) {
-        if (start == null || point.equals(last)) return;
+        if (moving) {
+            anchor = point.offset(-grabX, -grabZ);
+            return;
+        }
+        if (handle >= 0 && curve != null) {
+            if (!curve.nodes[handle].equals(point)) {
+                curve.nodes[handle] = point;
+                fitCurve();
+            }
+            return;
+        }
+        if (start == null) return;
         boolean free = gesture == Tool.Pen || gesture == Tool.Erase;
-        if (!free) preview.clear();
+        if (free && point.equals(last)) return;
+        boolean linear = gesture == Tool.Line || gesture == Tool.Ruler || gesture == Tool.Road || gesture == Tool.Curve;
         if (!free && Screen.hasShiftDown()) {
             int dx = point.x() - start.x(), dz = point.z() - start.z();
-            int size = Math.max(Math.abs(dx), Math.abs(dz));
-            if (gesture == Tool.Line || gesture == Tool.Ruler) {
-                point = Math.abs(dx) > Math.abs(dz) ? new Point(point.x(), start.z()) : new Point(start.x(), point.z());
-            } else {
-                point = start.offset(dx < 0 ? -size : size, dz < 0 ? -size : size);
-            }
+            int extent = Math.max(Math.abs(dx), Math.abs(dz));
+            point = linear ? Route.snap(start, point) :
+                start.offset(dx < 0 ? -extent : extent, dz < 0 ? -extent : extent);
         }
+        corner = free && last != null ? last : start;
+        if (!free && Screen.hasAltDown()) corner = start.offset(start.x() - point.x(), start.z() - point.z());
+        if (!free) preview.clear();
         try {
-            Geometry.draw(preview, gesture, free && last != null ? last : start, point,
-                gesture == Tool.Select || gesture == Tool.Ruler ? 1 : brush);
+            if (gesture == Tool.Road || gesture == Tool.Curve) {
+                int[] edges = gesture == Tool.Road || prefs.roadEdges ? Route.offsets(prefs.offsets) : new int[0];
+                new Route(corner, point).trace(preview, prefs.brush, edges, gesture == Tool.Curve);
+            } else {
+                Geometry.draw(preview, gesture, corner, point,
+                    gesture == Tool.Select || gesture == Tool.Ruler ? 1 : prefs.brush);
+            }
             last = point;
         } catch (IllegalArgumentException failure) {
             stopStroke();
@@ -264,78 +354,158 @@ public final class Draft {
         }
     }
 
-    private void finish() throws IOException {
-        Layer layer = plans.current();
-        if (gesture == Tool.Select) {
-            selection = new Selection(layer, start, last);
-            if (selection.pattern.isEmpty()) {
-                selection = null;
-                show("No marks on this layer");
-            } else show("Move or Copy, then click the new NW corner");
-        } else if (gesture == Tool.Ruler) {
-            show(measure());
-        } else {
-            var ink = new Ink(color, "");
-            plans.edit(() -> {
-                for (Point point : preview) {
-                    if (gesture == Tool.Erase) layer.cells.remove(point);
-                    else layer.cells.put(point, ink);
-                }
-            });
-        }
-    }
-
     private String measure() {
-        int dx = Math.abs(last.x() - start.x()), dz = Math.abs(last.z() - start.z());
+        int dx = Math.abs(last.x() - corner.x()), dz = Math.abs(last.z() - corner.z());
         return (dx + 1) + " x " + (dz + 1) + " | " + preview.size() + " cells | "
             + String.format(Locale.ROOT, "%.1f m", Math.hypot(dx, dz));
     }
 
+    private void finish() throws IOException {
+        if (moving) {
+            place(anchor, true);
+        } else if (start != null) {
+            if (gesture == Tool.Select) {
+                selection = new Selection(plans.current(), corner, last);
+                if (selection.pattern.isEmpty()) {
+                    selection = null;
+                    show("No marks on this layer");
+                } else anchor = selection.origin;
+            } else if (gesture == Tool.Ruler) show(measure());
+            else if (gesture == Tool.Curve) curve = new Route(corner, last);
+            else paint(preview, gesture == Tool.Erase);
+        }
+    }
+
+    private void place(Point at, boolean keep) throws IOException {
+        if (selection == null || !writable(plans.current())) return;
+        plans.edit(() -> selection.place(plans.current(), at));
+        if (keep) {
+            selection.original.clear();
+            selection.pattern.keySet().forEach(p -> selection.original.add(at.offset(p.x(), p.z())));
+            selection.origin = anchor = at;
+            selection.move = false;
+        }
+    }
+
+    void transform(boolean rotate) throws IOException {
+        if (selection == null) return;
+        if (tool != Tool.Stamp && !writable(plans.current())) return;
+        selection.transform(rotate);
+        if (tool != Tool.Stamp) {
+            selection.move = true;
+            place(anchor, true);
+        }
+    }
+
+    void copy() {
+        if (selection == null) return;
+        clipboard = selection.duplicate();
+        show("Copied. Select a layer and press Ctrl+V");
+    }
+
+    void paste() {
+        if (clipboard == null) {
+            show("Copy a selection first");
+            return;
+        }
+        cancel();
+        pan = false;
+        tool = Tool.Stamp;
+        selection = clipboard.duplicate();
+        anchor = cursor;
+    }
+
+    void deleteMarks() throws IOException {
+        if (selection == null || tool == Tool.Stamp || !writable(plans.current())) return;
+        plans.edit(() -> selection.original.forEach(plans.current().cells::remove));
+        cancel();
+    }
+
+    private Point pick(double x, double y) {
+        return view.pick(x * view.width() / game.getWindow().getGuiScaledWidth(),
+            y * view.height() / game.getWindow().getGuiScaledHeight());
+    }
+
+    boolean shown(Layer layer) {
+        return isolated == null ? layer.visible : isolated == layer;
+    }
+
     private void press(ScreenEvent.MouseButtonPressed.Pre event) {
-        if (!(event.getScreen() instanceof Fullscreen) || plans == null || view == null) return;
-        double mx = event.getMouseX(), my = event.getMouseY();
+        if (!(event.getScreen() instanceof Fullscreen) || plans == null || view == null || ui.scale == 0) return;
+        double x = event.getMouseX(), y = event.getMouseY();
         if (typing != null || captured) {
             event.setCanceled(true);
             return;
         }
-        for (Button button : buttons) {
-            if (button.contains(mx / panelScale, my / panelScale - panelY)) {
-                event.setCanceled(true);
-                if (event.getButton() == 0) attempt(button.action);
-                captured = true;
-                return;
-            }
-        }
-        if (!editing || pan || event.getButton() > 1) return;
-        if (mx / panelScale >= 2 && mx / panelScale <= 121 && my / panelScale >= panelY - 3
-            && my / panelScale < panelY + (selection == null ? 170 : 184)) {
+        Panel.Hit hit = ui.at(x / ui.scale, y / ui.scale);
+        button = event.getButton();
+        if (hit != null && !space) {
             event.setCanceled(true);
+            if (button == 0) {
+                attempt(hit.action());
+                if (window.dragging) window.grab(x, y);
+                if (slide != null) adjust(x);
+            } else if (button == 1 && editing) cancel();
             captured = true;
             return;
         }
+        if (!editing || space || pan || button > 2) return;
+        if (y < 25 || y > game.getWindow().getGuiScaledHeight() - 25 || x < 25
+            || x > game.getWindow().getGuiScaledWidth() - 25) return;
         event.setCanceled(true);
         captured = true;
+        Point point = pick(x, y);
+        if (picker || library || (button == 1 && (selection != null || curve != null))) {
+            cancel();
+            return;
+        }
+        if (button == 2) {
+            for (Layer layer : plans.layers.reversed()) {
+                Ink ink = layer.cells.get(point);
+                if (shown(layer) && ink != null) {
+                    prefs.choose(ink.color());
+                    return;
+                }
+            }
+            show("No ink under cursor");
+            return;
+        }
         if (view.size() < 1) {
             show("Zoom in to at least one pixel per block");
             return;
         }
-        Point point = pick(mx, my);
-        Layer layer = plans.current();
-        if (event.getButton() == 1 && selection != null) {
-            cancel();
+        if (curve != null) {
+            double closest = 10;
+            for (int i = 0; i < 4; i++) {
+                Point node = curve.nodes[i];
+                double distance = Math.hypot(x / ui.scale - screenX(node), y / ui.scale - screenY(node));
+                if (distance < closest) {
+                    handle = i;
+                    closest = distance;
+                }
+            }
+            if (handle < 0) show("Drag curve handles, Enter to apply, Esc to cancel");
             return;
         }
-        Tool chosen = event.getButton() == 1 ? Tool.Erase : tool;
+        Tool chosen = button == 1 ? Tool.Erase : tool;
+        Layer layer = plans.current();
         if (chosen != Tool.Select && chosen != Tool.Ruler && !writable(layer)) return;
         if (chosen == Tool.Stamp && selection != null) {
-            attempt(() -> {
-                plans.edit(() -> selection.place(layer, point));
-                if (selection.move) cancel();
-            });
+            attempt(() -> place(point, false));
         } else if (chosen == Tool.Label) {
             labelPoint = point;
-            typing = layer.cells.getOrDefault(point, new Ink(color, "")).label();
+            prompt("Label", layer.cells.getOrDefault(point, new Ink(prefs.color, "")).label());
         } else {
+            if (selection != null) {
+                grabX = point.x() - anchor.x();
+                grabZ = point.z() - anchor.z();
+                if (grabX >= 0 && grabZ >= 0 && grabX < selection.width && grabZ < selection.depth) {
+                    if (!writable(layer)) return;
+                    moving = true;
+                    selection.move = !Screen.hasControlDown();
+                    return;
+                }
+            }
             selection = null;
             gesture = chosen;
             start = point;
@@ -343,154 +513,201 @@ public final class Draft {
         }
     }
 
-    private Point pick(double mx, double my) {
-        return view.pick(mx * view.width() / game.getWindow().getGuiScaledWidth(),
-            my * view.height() / game.getWindow().getGuiScaledHeight());
+    private void scroll(ScreenEvent.MouseScrolled.Pre event) {
+        if (!(event.getScreen() instanceof Fullscreen) || !editing || plans == null) return;
+        int delta = (int) Math.signum(event.getScrollDeltaY());
+        double x = event.getMouseX() / ui.scale;
+        if (captured || typing != null) {
+            event.setCanceled(true);
+            return;
+        }
+        if (Screen.hasControlDown()) changeBrush(delta);
+        else if (library) stampScroll = Math.clamp(stampScroll - delta, 0, Math.max(0, prefs.stamps.size() - 7));
+        else if (prefs.layers && x >= right && x < right + 140) {
+            layerScroll = Math.clamp(layerScroll - delta, 0, Math.max(0, plans.layers.size() - rows));
+        } else return;
+        event.setCanceled(true);
     }
 
-    private void scroll(ScreenEvent.MouseScrolled.Pre event) {
-        if (event.getScreen() instanceof Fullscreen && (start != null || typing != null)) event.setCanceled(true);
+    private void adjust(double x) {
+        double fraction = Math.clamp((x / ui.scale - sliderStart) / sliderLength, 0, 1);
+        sliderValue = minimum + (int) Math.round(fraction * (maximum - minimum));
+        slide.accept(sliderValue);
     }
 
     private void drag(ScreenEvent.MouseDragged.Pre event) {
         if (!(event.getScreen() instanceof Fullscreen) || !captured) return;
         event.setCanceled(true);
-        stroke(pick(event.getMouseX(), event.getMouseY()));
+        if (window.dragging) window.move(event.getMouseX(), event.getMouseY());
+        else if (slide != null) adjust(event.getMouseX());
+        else stroke(pick(event.getMouseX(), event.getMouseY()));
     }
 
     private void release(ScreenEvent.MouseButtonReleased.Pre event) {
-        if (!(event.getScreen() instanceof Fullscreen) || !captured) return;
+        if (!(event.getScreen() instanceof Fullscreen) || !captured || event.getButton() != button) return;
         event.setCanceled(true);
-        stroke(pick(event.getMouseX(), event.getMouseY()));
-        if (start != null) attempt(this::finish);
+        if (window.dragging) window.move(event.getMouseX(), event.getMouseY());
+        else if (slide != null) {
+            adjust(event.getMouseX());
+            if (opacityDrag) attempt(() -> plans.edit(() -> plans.current().opacity = sliderValue));
+        } else if (rowDrag >= 0) {
+            int row = (int) Math.floor((event.getMouseY() / ui.scale - rowStart) / 18);
+            int target = plans.layers.size() - 1 - layerScroll - row;
+            if (row >= 0 && row < rows) attempt(() -> plans.reorder(rowDrag, target));
+        } else {
+            stroke(pick(event.getMouseX(), event.getMouseY()));
+            attempt(this::finish);
+        }
         stopStroke();
+        if (curve != null) fitCurve();
+    }
+
+    void prompt(String title, String value) {
+        prompt = title;
+        typing = value;
     }
 
     private void character(ScreenEvent.CharacterTyped.Pre event) {
         if (!(event.getScreen() instanceof Fullscreen) || typing == null) return;
         event.setCanceled(true);
         char c = event.getCodePoint();
-        if (c >= 32 && c < 127 && typing.length() < (labelPoint == null ? 24 : 48)) typing += c;
+        if (c >= 32 && c < 127 && typing.length() < (prompt.equals("Layer") ? 40 : 48)) typing += c;
+    }
+
+    private void confirm() throws IOException {
+        String value = typing.trim();
+        switch (prompt) {
+            case "Layer" -> {
+                if (!value.isBlank()) plans.edit(() -> plans.current().name = value);
+            }
+            case "Label" -> plans.edit(() -> {
+                if (value.isBlank()) plans.current().cells.remove(labelPoint);
+                else plans.current().cells.put(labelPoint, new Ink(prefs.color, value));
+            });
+            case "Offsets" -> {
+                Route.offsets(value);
+                prefs.offsets = value;
+                prefs.roadEdges = !value.isEmpty();
+                if (curve != null) fitCurve();
+            }
+            case "Stamp" -> {
+                if (value.isEmpty() || prefs.stamps.containsKey(value)) {
+                    show("Choose a unique stamp name");
+                    return;
+                }
+                prefs.stamps.put(value, Plans.stamp(selection));
+                prefs.save();
+                show("Saved " + value);
+            }
+        }
+        typing = null;
+        labelPoint = null;
+    }
+
+    private void keyUp(ScreenEvent.KeyReleased.Pre event) {
+        if (event.getScreen() instanceof Fullscreen && event.getKeyCode() == GLFW_KEY_SPACE && space) {
+            space = false;
+            event.setCanceled(true);
+        }
     }
 
     private void key(ScreenEvent.KeyPressed.Pre event) {
         if (!(event.getScreen() instanceof Fullscreen) || !editing || plans == null) return;
         int key = event.getKeyCode();
+        boolean ctrl = Screen.hasControlDown();
         if (typing != null) {
             event.setCanceled(true);
-            if (key == GLFW_KEY_ESCAPE) cancel();
+            if (key == GLFW_KEY_ESCAPE) typing = null;
             else if (key == GLFW_KEY_BACKSPACE && !typing.isEmpty()) typing = typing.substring(0, typing.length() - 1);
-            else if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER) {
-                attempt(() -> plans.edit(() -> {
-                    if (labelPoint == null) {
-                        if (!typing.isBlank()) plans.current().name = typing;
-                    } else if (typing.isBlank()) plans.current().cells.remove(labelPoint);
-                    else plans.current().cells.put(labelPoint, new Ink(color, typing));
-                }));
-                cancel();
-            }
+            else if (ctrl && key == GLFW_KEY_A) typing = "";
+            else if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER) attempt(this::confirm);
             return;
         }
         if (key == GLFW_KEY_ESCAPE) {
-            if (selection == null && start == null) editing = false;
-            cancel();
-        } else if (Screen.hasControlDown() && (key == GLFW_KEY_Z || key == GLFW_KEY_Y)) {
+            if (!library && !picker && selection == null && start == null && curve == null) done();
+            else cancel();
+        } else if (captured) return;
+        else if (key == GLFW_KEY_SPACE) space = true;
+        else if (ctrl && (key == GLFW_KEY_Z || key == GLFW_KEY_Y)) {
             attempt(() -> history(key == GLFW_KEY_Y || Screen.hasShiftDown()));
-        } else if (key == GLFW_KEY_R && selection != null) selection.transform(true);
-        else if (key == GLFW_KEY_M && selection != null) selection.transform(false);
-        else return;
+        } else if (ctrl && key == GLFW_KEY_C) copy();
+        else if (ctrl && key == GLFW_KEY_V) paste();
+        else if (key == GLFW_KEY_ENTER && curve != null) attempt(this::applyCurve);
+        else if (key == GLFW_KEY_DELETE && selection != null) attempt(this::deleteMarks);
+        else if ((key == GLFW_KEY_R || key == GLFW_KEY_M) && selection != null) {
+            attempt(() -> transform(key == GLFW_KEY_R));
+        } else if (selection != null && tool != Tool.Stamp && key >= GLFW_KEY_RIGHT && key <= GLFW_KEY_UP) {
+            if (writable(plans.current())) {
+                int dx = key == GLFW_KEY_LEFT ? -1 : key == GLFW_KEY_RIGHT ? 1 : 0;
+                int dz = key == GLFW_KEY_UP ? -1 : key == GLFW_KEY_DOWN ? 1 : 0;
+                selection.move = true;
+                attempt(() -> place(anchor.offset(dx, dz), true));
+            }
+        } else return;
         event.setCanceled(true);
     }
 
-    private void button(int column, int row, int columns, String name, boolean active, Action action) {
-        buttons.add(new Button(5 + column * 38, row * 14, columns * 38 - 1, name, active, -1, action));
+    void done() {
+        if (stamp() == null) cancel();
+        editing = pan = space = false;
+        isolated = null;
+        attempt(prefs::save);
     }
 
-    private void toolbar() {
-        buttons.clear();
-        button(editing ? 0 : 1, 0, 1, editing ? "Done" : "Draft", editing, () -> {
-            editing = !editing;
-            pan = false;
-            if (editing || stamp() == null) cancel();
-        });
-        if (!editing) return;
-        Layer layer = plans.current();
-        button(1, 0, 1, "Pan", pan, () -> pan = !pan);
-        button(2, 0, 1, "Grid", grid, () -> grid = !grid);
-        for (Tool choice : Tool.values()) {
-            if (choice == Tool.Stamp) continue;
-            int i = choice.ordinal();
-            button(i % 3, 1 + i / 3, 1, choice.name(), tool == choice && !pan, () -> select(choice));
-        }
-        button(1, 4, 1, "Undo", false, () -> history(false));
-        button(2, 4, 1, "Redo", false, () -> history(true));
-        for (int i = 0; i < COLORS.length; i++) {
-            int rgb = COLORS[i];
-            buttons.add(new Button(5 + i * 12, 70, 11, "", rgb == color, rgb, () -> color = rgb));
-        }
-        button(0, 6, 1, "W " + brush + "+", false, () -> brush = Math.min(15, brush + 1));
-        button(1, 6, 1, "W -", false, () -> brush = Math.max(1, brush - 1));
-        button(2, 6, 1, layer.opacity + "%", false,
-            () -> plans.edit(() -> layer.opacity = layer.opacity % 100 + 10));
-        button(0, 7, 3, (plans.active + 1) + "/" + plans.layers.size() + " " + layer.name, true, () -> {
-            cancel();
-            typing = layer.name;
-        });
-        button(0, 8, 1, "Prev", false, () -> cycle(-1));
-        button(1, 8, 1, "Next", false, () -> cycle(1));
-        button(2, 8, 1, "New", false, () -> {
-            cancel();
-            plans.edit(() -> {
-                Layer added = new Layer("Layer " + (plans.layers.size() + 1));
-                added.height = game.player.getBlockY();
-                plans.add(added);
-            });
-            typing = plans.current().name;
-        });
-        button(0, 9, 1, layer.visible ? "Shown" : "Hidden", layer.visible,
-            () -> plans.edit(() -> layer.visible = !layer.visible));
-        button(1, 9, 1, "Lock", layer.locked, () -> plans.edit(() -> layer.locked = !layer.locked));
-        button(2, 9, 1, "Ghost", layer.project, () -> plans.edit(() -> layer.project = !layer.project));
-        button(0, 10, 1, "Y-", false, () -> plans.edit(() -> layer.height = Math.max(-1000000, layer.height - 1)));
-        button(1, 10, 1, "Y" + layer.height, false, () -> plans.edit(() -> layer.height = game.player.getBlockY()));
-        button(2, 10, 1, "Y+", false, () -> plans.edit(() -> layer.height = Math.min(1000000, layer.height + 1)));
-        if (selection != null) {
-            button(0, 11, 1, "Move", selection.move, () -> {
-                selection.move = true;
-                tool = Tool.Stamp;
-            });
-            button(1, 11, 1, "Copy", tool == Tool.Stamp && !selection.move, () -> {
-                selection.move = false;
-                tool = Tool.Stamp;
-            });
-            button(2, 11, 1, "Cancel", false, this::cancel);
-            button(0, 12, 1, "Turn", false, () -> selection.transform(true));
-            button(1, 12, 1, "Mirror", false, () -> selection.transform(false));
-            button(2, 12, 1, "Delete", false, () -> {
-                if (writable(layer)) {
-                    plans.edit(() -> selection.original.forEach(layer.cells::remove));
-                    cancel();
-                }
-            });
-        } else {
-            button(0, 11, 1, "Export", false, () -> {
-                game.keyboardHandler.setClipboard(plans.exportLayer());
-                show("Layer copied to clipboard");
-            });
-            button(1, 11, 1, "Import", false, () -> plans.importLayer(game.keyboardHandler.getClipboard().trim()));
-            button(2, 11, 1, "Drop", false, () -> {
-                if (!Screen.hasShiftDown()) show("Shift-click to delete layer");
-                else if (plans.layers.size() > 1 && !layer.locked) plans.edit(() -> {
-                    plans.layers.remove(layer);
-                    plans.active = Math.max(0, plans.active - 1);
-                });
-            });
-        }
+    void reveal() {
+        int index = plans.layers.size() - 1 - plans.active;
+        layerScroll = Math.clamp(layerScroll, Math.max(0, index - rows + 1), index);
     }
 
-    private void cycle(int step) {
+    void changeBrush(int delta) {
+        prefs.brush = Math.clamp(prefs.brush + delta, 1, 15);
+        if (curve != null) fitCurve();
+    }
+
+    void pickLayer(Layer layer) {
+        long now = System.currentTimeMillis();
         cancel();
-        plans.active = Math.floorMod(plans.active + step, plans.layers.size());
+        plans.active = plans.layers.indexOf(layer);
+        if (isolated != null) isolated = layer;
+        if (layer == clicked && now - lastClick < 350) {
+            prompt("Layer", layer.name);
+            clicked = null;
+        } else {
+            rowDrag = plans.active;
+            clicked = layer;
+        }
+        lastClick = now;
+    }
+
+    void addLayer(boolean duplicate) throws IOException {
+        cancel();
+        isolated = null;
+        Layer layer = duplicate ? plans.current().copy() : new Layer("Layer " + (plans.layers.size() + 1));
+        if (duplicate) layer.name = layer.name.substring(0, Math.min(34, layer.name.length())) + " copy";
+        else {
+            layer.height = game.player.getBlockY();
+            layer.accent = prefs.color;
+        }
+        layer.locked = false;
+        plans.edit(() -> plans.add(layer));
+        reveal();
+        if (!duplicate) prompt("Layer", "");
+    }
+
+    void visibility(Layer layer) throws IOException {
+        if (Screen.hasAltDown()) isolated = isolated == layer ? null : layer;
+        else {
+            isolated = null;
+            plans.edit(() -> layer.visible = !layer.visible);
+        }
+    }
+
+    int screenX(Point p) {
+        return (int) Math.round((view.x(p.x()) + view.size() / 2) * ui.width / view.width());
+    }
+
+    int screenY(Point p) {
+        return (int) Math.round((view.y(p.z()) + view.size() / 2) * ui.height / view.height());
     }
 
     private void render(ScreenEvent.Render.Post event) {
@@ -501,97 +718,123 @@ public final class Draft {
             Plans next = load(dimension.location().toString());
             if (next != plans) {
                 cancel();
+                isolated = null;
                 plans = next;
+                reveal();
             }
         } catch (IOException failure) {
             plans = null;
             event.getGuiGraphics().drawString(game.font, "Cannot read draft: " + failure.getMessage(), 4, 40, -1);
             return;
         }
-        var window = game.getWindow();
+        var display = game.getWindow();
         var graphics = event.getGuiGraphics();
         view = new View(map.getCenterBlockX(true), map.getCenterBlockZ(true), map.getZoom() / 512.0,
-            window.getScreenWidth(), window.getScreenHeight());
+            display.getScreenWidth(), display.getScreenHeight());
         cursor = view.pick(game.mouseHandler.xpos(), game.mouseHandler.ypos());
         graphics.pose().pushPose();
         graphics.pose().translate(0, 0, 350);
+        ui.begin(graphics);
+        boolean hover = ui.at(ui.mx, ui.my) != null;
+        ui.hits.clear();
         graphics.pose().pushPose();
-        graphics.pose().scale((float) graphics.guiWidth() / view.width(),
-            (float) graphics.guiHeight() / view.height(), 1);
-        drawMap(graphics);
+        graphics.pose().scale(graphics.guiWidth() / (view.width() * ui.scale),
+            graphics.guiHeight() / (view.height() * ui.scale), 1);
+        drawMap(graphics, hover);
         graphics.pose().popPose();
-        panelScale = Math.min(1, (graphics.guiHeight() - 28) / 190.0);
-        panelY = editing ? (int) (graphics.guiHeight() / panelScale - 182) / 2
-            : (int) (graphics.guiHeight() / panelScale / 2) - 7;
-        toolbar();
-        graphics.pose().pushPose();
-        graphics.pose().scale((float) panelScale, (float) panelScale, 1);
-        graphics.pose().translate(0, panelY, 1);
-        if (editing) graphics.fill(2, -3, 121, selection == null ? 170 : 184, 0xf0121c25);
-        for (Button b : buttons) {
-            boolean hover = b.contains(event.getMouseX() / panelScale, event.getMouseY() / panelScale - panelY);
-            int fill = b.swatch != -1 ? b.swatch : b.active ? 0x186b67 : hover ? 0x455a6c : 0x243745;
-            graphics.fill(b.x, b.y, b.x + b.width, b.y + 13, 0xff000000 | fill);
-            if (hover || b.active) graphics.renderOutline(b.x, b.y, b.width, 13, hover ? -1 : 0xff94fbe0);
-            graphics.drawCenteredString(game.font, game.font.plainSubstrByWidth(b.text, b.width - 2),
-                b.x + b.width / 2, b.y + 3, -1);
-        }
-        graphics.pose().popPose();
-        if (editing) {
-            String info = "X " + cursor.x() + "  Z " + cursor.z() + " | " + plans.current().cells.size() + " cells";
-            if (start != null && last != null) info = measure();
-            else if (System.currentTimeMillis() < expires) info = message;
-            else if (selection != null) info = selection.width + " x " + selection.depth + " | R rotate / M mirror";
-            if (typing != null) info = (labelPoint == null ? "Layer: " : "Label: ") + typing + "_  [Enter]";
-            if (plans.dirty) info = "UNSAVED | " + info;
-            int x = graphics.guiWidth() / 2, y = graphics.guiHeight() - 31;
-            if (graphics.guiHeight() < 245) {
-                x += 55;
-                info = game.font.plainSubstrByWidth(info, graphics.guiWidth() - 124);
-            }
-            int half = game.font.width(info) / 2 + 5;
-            graphics.fill(x - half, y - 2, x + half, y + 11, 0xed121c25);
-            graphics.drawCenteredString(game.font, info, x, y, 0xffa9ffec);
-        }
+        if (editing && !pan && !space && !hover && typing == null) overlays();
+        graphics.pose().translate(0, 0, 10);
+        window.draw();
+        ui.end(editing && !captured && typing == null);
         graphics.pose().popPose();
     }
 
-    private void drawMap(GuiGraphics graphics) {
-        if (editing && grid && view.size() >= 6) {
+    private void overlays() {
+        if (curve != null) {
+            for (int i : new int[]{0, 2}) {
+                Point a = curve.nodes[i], b = curve.nodes[i + 1];
+                int x = screenX(a), y = screenY(a), dx = screenX(b) - x, dy = screenY(b) - y;
+                for (int j = 0; j < 60; j++) {
+                    int px = x + dx * j / 60, py = y + dy * j / 60;
+                    ui.graphics.fill(px, py, px + 1, py + 1, TEXT);
+                }
+            }
+            for (int i = 0; i < 4; i++) {
+                Point node = curve.nodes[i];
+                ui.frame(screenX(node) - 3, screenY(node) - 3, 7, 7, DARK, i == 0 || i == 3 ? TEXT : GOLD);
+            }
+        }
+        if (start != null && last != null) ui.bubble(ui.mx + 9, ui.my + 10, measure());
+        else if (!footprint.isEmpty() && prefs.brush > 1) {
+            int offset = (int) Math.ceil(prefs.brush * view.size() * ui.width / view.width() / 2) + 5;
+            ui.bubble(ui.mx + offset, ui.my + 6, prefs.brush + " x " + prefs.brush);
+        }
+    }
+
+    private void drawMap(GuiGraphics graphics, boolean hover) {
+        footprint.clear();
+        boolean drawing = editing && !space && !pan && typing == null;
+        if (editing && prefs.grid > 0 && view.size() * prefs.grid >= 4) {
             Point corner = view.pick(0, 0);
             for (int x = corner.x(); view.x(x) < view.width(); x++) {
-                graphics.fill(view.x(x), 0, view.x(x) + 1, view.height(), x % 16 == 0 ? 0x82ffffff : 0x30ffffff);
+                if (x % prefs.grid == 0) graphics.fill(view.x(x), 0, view.x(x) + 1, view.height(),
+                    x % 16 == 0 ? 0x99ffe6af : 0x32ffffff);
             }
             for (int z = corner.z(); view.y(z) < view.height(); z++) {
-                graphics.fill(0, view.y(z), view.width(), view.y(z) + 1, z % 16 == 0 ? 0x82ffffff : 0x30ffffff);
+                if (z % prefs.grid == 0) graphics.fill(0, view.y(z), view.width(), view.y(z) + 1,
+                    z % 16 == 0 ? 0x99ffe6af : 0x32ffffff);
             }
         }
+        Tool brushTool = gesture == null ? tool : gesture;
+        if (drawing && !hover && view.size() >= 1 && (brushTool == Tool.Pen || brushTool == Tool.Erase)) {
+            Geometry.draw(footprint, brushTool, cursor, cursor, prefs.brush);
+        }
+        boolean erasing = brushTool == Tool.Erase;
         for (Layer layer : plans.layers) {
-            if (!layer.visible) continue;
-            int alpha = layer.opacity * 255 / 100 << 24;
+            if (!shown(layer)) continue;
+            boolean active = layer == plans.current();
+            int opacity = active && opacityDrag ? sliderValue : layer.opacity;
+            int alpha = opacity * 255 / 100 << 24;
+            boolean paint = active && drawing && gesture != Tool.Select && gesture != Tool.Ruler;
             layer.cells.forEach((point, ink) -> {
-                if (selection != null && selection.move && layer == plans.current()
-                    && selection.original.contains(point)) return;
+                if (active && moving && selection.move && selection.original.contains(point)) return;
+                if (paint && (preview.contains(point) || footprint.contains(point))) return;
                 cell(graphics, point, alpha | (ink.color() & 0xffffff));
             });
-            layer.cells.forEach((point, ink) -> {
-                if (!ink.label().isEmpty() && view.size() >= 1) {
-                    graphics.drawString(game.font, ink.label(), view.x(point.x()), view.y(point.z()), -1);
-                }
-            });
+            if (paint) {
+                int tint = erasing ? 0x90ff5646 : alpha | prefs.color;
+                for (Point point : preview) cell(graphics, point, tint);
+                for (Point point : footprint) if (!preview.contains(point)) cell(graphics, point, tint);
+            }
+            for (var entry : layer.cells.entrySet()) {
+                String label = entry.getValue().label();
+                if (label.isEmpty() || view.size() < 1) continue;
+                Point p = entry.getKey();
+                graphics.pose().pushPose();
+                graphics.pose().translate(view.x(p.x()), view.y(p.z()), 1);
+                float factor = (float) game.getWindow().getGuiScale();
+                graphics.pose().scale(factor, factor, 1);
+                graphics.drawString(game.font, label, 0, 0, TEXT);
+                graphics.pose().popPose();
+            }
         }
-        if (!editing || pan) return;
-        if (selection != null) {
-            Point anchor = tool == Tool.Stamp ? cursor : selection.origin;
-            selection.pattern.forEach((p, ink) -> cell(graphics, anchor.offset(p.x(), p.z()),
-                0xe0000000 | (ink.color() & 0xffffff)));
-            graphics.renderOutline(view.x(anchor.x()), view.y(anchor.z()),
-                (int) Math.round(selection.width * view.size()), (int) Math.round(selection.depth * view.size()), -1);
+        if (!drawing) return;
+        if (gesture == Tool.Select || gesture == Tool.Ruler) {
+            for (Point point : preview) cell(graphics, point, 0xbcfff4d6);
         }
-        int tint = gesture == Tool.Erase ? 0xffff3854 : 0xcd000000 | color;
-        for (Point point : preview) cell(graphics, point, tint);
-        if (view.size() >= 1) graphics.renderOutline(view.x(cursor.x()), view.y(cursor.z()),
-            (int) view.size(), (int) view.size(), -1);
+        if (selection != null && (tool != Tool.Stamp || !hover)) {
+            Point origin = tool == Tool.Stamp ? cursor : anchor;
+            if (moving || tool == Tool.Stamp) selection.pattern.forEach((p, ink) ->
+                cell(graphics, origin.offset(p.x(), p.z()), 0xcd000000 | (ink.color() & 0xffffff)));
+            graphics.renderOutline(view.x(origin.x()), view.y(origin.z()),
+                (int) Math.round(selection.width * view.size()), (int) Math.round(selection.depth * view.size()), GOLD);
+        }
+        if (!hover && view.size() >= 1) {
+            int width = footprint.isEmpty() ? 1 : prefs.brush;
+            int size = (int) view.size() * width;
+            graphics.renderOutline(view.x(cursor.x() - width / 2), view.y(cursor.z() - width / 2),
+                size, size, erasing ? 0xffff8275 : TEXT);
+        }
     }
 
     private void cell(GuiGraphics graphics, Point point, int argb) {

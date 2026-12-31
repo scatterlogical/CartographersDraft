@@ -24,6 +24,12 @@ final class Selection {
         });
     }
 
+    Selection duplicate() {
+        Layer source = new Layer("Stamp");
+        source.cells.putAll(pattern);
+        return new Selection(source, new Point(0, 0), new Point(width - 1, depth - 1));
+    }
+
     void transform(boolean rotate) {
         Map<Point, Ink> previous = new HashMap<>(pattern);
         pattern.clear();

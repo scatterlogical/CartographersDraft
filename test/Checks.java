@@ -2,6 +2,7 @@ package plotter;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import static plotter.Geometry.*;
 import static plotter.Plans.*;
@@ -68,6 +69,71 @@ public class Checks {
         } catch (IOException expected) {
             assert reload.layers.size() == 5;
         }
+        assert Plans.readStamp(Plans.stamp(selection)).pattern.equals(selection.pattern);
+        reload.delete();
+        assert reload.layers.size() == 4;
+        reload.history(false);
+        assert reload.layers.size() == 5;
+        reload.reorder(4, 1);
+        assert reload.active == 1;
+        reload.merge();
+        assert reload.layers.size() == 4 && reload.active == 0;
+        reload.current().locked = true;
+        try {
+            reload.delete();
+            throw new AssertionError();
+        } catch (IllegalArgumentException expected) {
+            assert reload.layers.size() == 4;
+        }
+        reload.current().terrain = true;
+        reload.current().elevations.put(b, -59);
+        reload.save();
+        assert new Plans(file, 64).current().elevations.get(b) == -59;
+        var settings = new Preferences(folder.resolve("prefs"));
+        settings.choose(0xaabbcc);
+        settings.left = 78;
+        settings.layers = true;
+        settings.stamps.put("Roof", Plans.stamp(selection));
+        settings.save();
+        var restored = new Preferences(settings.path);
+        assert restored.left == 78 && restored.layers && restored.color == 0xaabbcc;
+        assert Plans.readStamp(restored.stamps.get("Roof")).pattern.equals(selection.pattern);
+        Files.delete(settings.path);
+        for (int width = 1; width <= 15; width++) {
+            pixels.clear();
+            Geometry.draw(pixels, Tool.Pen, a, a, width);
+            assert pixels.size() == width * width;
+            assert pixels.contains(a.offset(-width / 2, -width / 2));
+        }
+        assert Route.snap(a, a.offset(10, 8)).equals(a.offset(9, 9));
+        var route = new Route(a, a.offset(20, 0));
+        pixels.clear();
+        route.trace(pixels, 3, Route.offsets("-4,4"), false);
+        assert pixels.size() == 23 * 3 + 42;
+        route.nodes[1] = a.offset(0, 24);
+        route.nodes[2] = a.offset(20, -24);
+        pixels.clear();
+        route.trace(pixels, 2, Route.offsets("-5,5"), true);
+        assert pixels.contains(a) && pixels.contains(route.nodes[3]);
+        var target = new Layer("Test");
+        pixels.forEach(point -> target.cells.put(point, ink));
+        assert target.cells.keySet().equals(pixels);
+        Files.delete(file);
+        // 7 by 4 outline from the Alpha 1 smoke world.
+        byte[] legacy = Base64.getDecoder().decode(
+            "H4sIAAAAAAAA/wvwCWFkgAAWBm63/NK8lMSSzPy8YrCo2////4+AWEJAxg8gzcjg9OgKAwOQ9xOF9wNsAoz3" +
+            "C1UOiP+j8P7Beb9RzUSR+4Mi9wtF7i+K3G8UuX8ocn8w5BDu/Isqh+LOfwg5Btag/MQUpBCBhBdQND8NQ5TT" +
+            "NzE5IzMvtagSTQYAlxuS62oBAAA=");
+        Files.write(file, legacy);
+        Plans loaded = new Plans(file, 0);
+        assert loaded.current().cells.size() == 18;
+        loaded.save();
+        Path backup = folder.resolve("test.draft.alpha1");
+        assert Arrays.equals(legacy, Files.readAllBytes(backup));
+        Plans modern = new Plans(file, 100);
+        assert modern.current().cells.equals(loaded.current().cells);
+        assert modern.current().height == loaded.current().height;
+        Files.delete(backup);
         Files.delete(file);
         Files.delete(folder);
         System.out.println("Draft geometry, selection, history, sharing and persistence passed");

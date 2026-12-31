@@ -4,7 +4,7 @@ license="All Rights Reserved"
 
 [[mods]]
 modId="cartographersdraft"
-version="0.1.0-alpha.1"
+version="0.1.0-alpha.2"
 displayName="Cartographer's Draft"
 description="Block-scale plans for JourneyMap and a drafting quill for marking footprints."
 

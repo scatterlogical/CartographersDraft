@@ -68,6 +68,20 @@ public class Smoke {
                     var screen=mc.screen;
                     for(String line:java.nio.file.Files.readAllLines(java.nio.file.Path.of("actions"))) {
                         var a=line.split(" ");
+                        if(a[0].equals("scale")){
+                            mc.options.guiScale().set(Integer.parseInt(a[1]));
+                            mc.resizeDisplay();
+                            continue;
+                        }
+                        if(a[0].equals("pointer")){
+                            org.lwjgl.glfw.GLFW.glfwSetCursorPos(mc.getWindow().getWindow(),
+                                Integer.parseInt(a[1]),Integer.parseInt(a[2]));
+                            continue;
+                        }
+                        if(a[0].equals("key")){
+                            NeoForge.EVENT_BUS.post(new ScreenEvent.KeyPressed.Pre(screen,Integer.parseInt(a[1]),0,0));
+                            continue;
+                        }
                         if(a[0].equals("close")){mc.setScreen(null);continue;}
                         if(a[0].equals("quit")){mc.stop();continue;}
                         if(a[0].equals("shot")){shot(a[1]);continue;}
@@ -78,7 +92,12 @@ public class Smoke {
                         }
                         int x=Integer.parseInt(a[1]),y=Integer.parseInt(a[2]);
                         NeoForge.EVENT_BUS.post(new ScreenEvent.MouseButtonPressed.Pre(screen,x,y,0));
-                        if(a.length>3){x=Integer.parseInt(a[3]);y=Integer.parseInt(a[4]);}
+                        if(a.length>3){
+                            int endX=Integer.parseInt(a[3]),endY=Integer.parseInt(a[4]);
+                            NeoForge.EVENT_BUS.post(new ScreenEvent.MouseDragged.Pre(screen,endX,endY,0,endX-x,endY-y));
+                            x=endX;
+                            y=endY;
+                        }
                         NeoForge.EVENT_BUS.post(new ScreenEvent.MouseButtonReleased.Pre(screen,x,y,0));
                     }
                     System.out.println("SMOKE done "+mc.screen+" "+mc.player.position());

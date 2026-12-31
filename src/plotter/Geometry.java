@@ -3,7 +3,7 @@ package plotter;
 import java.util.*;
 
 final class Geometry {
-    enum Tool { Pen, Erase, Line, Box, Fill, Oval, Disc, Ruler, Label, Select, Stamp }
+    enum Tool { Pen, Erase, Line, Box, Fill, Oval, Disc, Ruler, Label, Select, Curve, Road, Stamp }
     record Point(int x, int z) {
         Point offset(int dx, int dz) { return new Point(x + dx, z + dz); }
     }
