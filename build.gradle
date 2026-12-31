@@ -1,0 +1,42 @@
+plugins {
+    id 'java'
+    id 'net.neoforged.moddev' version '2.0.141'
+}
+
+group = 'dev.scatterlogical'
+version = '1.21.1-0.1.0-alpha.1'
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+sourceSets.main.java.srcDirs = ['src']
+sourceSets.main.resources.srcDirs = ['resources']
+sourceSets.test.java.srcDirs = ['test']
+
+neoForge {
+    version = '21.1.265'
+    mods {
+        cartographersdraft { sourceSet sourceSets.main }
+    }
+}
+
+def journey = file('libs/journeymap-neoforge-1.21.1-6.0.9.jar')
+def extractApi = tasks.register('extractApi', Copy) {
+    from zipTree(journey)
+    include 'META-INF/jarjar/journeymap-api-*.jar'
+    into layout.buildDirectory.dir('journey')
+}
+compileJava.dependsOn extractApi
+dependencies {
+    compileOnly fileTree(layout.buildDirectory.dir('journey')) { include '**/*.jar' }
+    compileOnly files(journey)
+}
+tasks.register('checkDraft', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'plotter.Checks'
+    enableAssertions = true
+}
+tasks.register('quill', Zip) {
+    from('resources') { include 'data/**' }
+    from 'pack.mcmeta'
+    archiveFileName = "Drafting-Quill-${version}.zip"
+    destinationDirectory = layout.buildDirectory.dir('libs')
+}

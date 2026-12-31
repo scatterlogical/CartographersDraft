@@ -1,0 +1,6 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="Private"
+[[mods]]
+modId="smoke"
+version="1.0"

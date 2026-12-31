@@ -1,0 +1,16 @@
+plugins {
+    id 'java'
+    id 'net.neoforged.moddev' version '2.0.141'
+}
+neoForge {
+    version = "21.1.265"
+    runs {
+        client {
+            client()
+            programArguments.addAll('--width','1600','--height','960')
+        }
+    }
+    mods {
+        smoke { sourceSet sourceSets.main }
+    }
+}

@@ -1,0 +1,18 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [{"item":"minecraft:feather"}, {"item":"minecraft:stick"}],
+  "result": {
+    "id": "minecraft:feather",
+    "count": 1,
+    "components": {
+      "minecraft:custom_data": {"cartographersdraft_quill":true},
+      "minecraft:item_name": "{\"text\":\"Drafting Quill\",\"color\":\"aqua\"}",
+      "minecraft:enchantment_glint_override":true,
+      "minecraft:lore": [
+        "{\"text\":\"Use to draft. Sneak + use to erase.\",\"color\":\"gray\",\"italic\":false}",
+        "{\"text\":\"JourneyMap > Draft to edit plans.\",\"color\":\"gray\",\"italic\":false}"
+      ]
+    }
+  }
+}

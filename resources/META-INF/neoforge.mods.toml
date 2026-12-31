@@ -1,0 +1,22 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="All Rights Reserved"
+
+[[mods]]
+modId="cartographersdraft"
+version="0.1.0-alpha.1"
+displayName="Cartographer's Draft"
+description="Block-scale plans for JourneyMap and a drafting quill for marking footprints."
+
+[[dependencies.cartographersdraft]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.1]"
+side="CLIENT"
+
+[[dependencies.cartographersdraft]]
+modId="journeymap"
+type="required"
+versionRange="[1.21.1-6.0.9]"
+ordering="AFTER"
+side="CLIENT"
