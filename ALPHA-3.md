@@ -23,3 +23,8 @@
   Respect visibility and isolation without changing saved toggles or world ghosts.
   Restore normal map visibility on returning to surface mode. Test overlapping
   tunnels at the same X/Z, adjacent level boundaries and negative Y.
+- [ ] Right-drag on the map erases with the selected drawing tool. Use the same
+  footprint as left-drag for pen, line, rectangle, circle and Bezier curves,
+  including width, fill or outline, modifiers and road offsets. Preview erased
+  cells in red. Keep the tool selected and undo each erase in one step.
+  Preserve right-click cancellation for active selections, paste and pending curves.
