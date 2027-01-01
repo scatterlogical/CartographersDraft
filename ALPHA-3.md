@@ -6,3 +6,8 @@
   and refresh on resource reload.
 - [ ] Check the Drafting Quill in hand and inventory alongside the editor with
   Scatternauts Full and Lite and with no BDcraft pack. Verify at 4x GUI scale.
+- [ ] Add a "Show ghosts through blocks" toggle to the Layers projection controls.
+  Default it off and remember the client setting. When enabled, draw ghosts
+  through terrain, including planned tunnel blocks inside solid rock. Respect
+  ghost opacity, range, layer visibility, projection toggles, active-only mode
+  and F8. Verify from outside a hillside and inside a partially dug tunnel.
