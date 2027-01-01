@@ -11,3 +11,8 @@
   through terrain, including planned tunnel blocks inside solid rock. Respect
   ghost opacity, range, layer visibility, projection toggles, active-only mode
   and F8. Verify from outside a hillside and inside a partially dug tunnel.
+- [ ] Make the in-world ghost shortcut rebindable in Controls (default F8).
+  Tap to toggle all world projections on or off. Hold to hide temporarily
+  and restore the previous state on release. A hold must never also toggle.
+  Show brief on/off feedback on tap. Preserve per-layer settings, through-block
+  mode and map drawings. Test both gestures starting with ghosts on and off.
