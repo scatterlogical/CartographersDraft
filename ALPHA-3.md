@@ -16,3 +16,10 @@
   and restore the previous state on release. A hold must never also toggle.
   Show brief on/off feedback on tap. Preserve per-layer settings, through-block
   mode and map drawings. Test both gestures starting with ghosts on and off.
+- [ ] Filter map drafts as the player scrolls through JourneyMap cave levels.
+  Use the selected map level, independent of player elevation. Show fixed-height
+  layers whose Y falls within the displayed level. Keep surface-following plans
+  out of cave views. Allow a shaft or ramp to span multiple selected levels.
+  Respect visibility and isolation without changing saved toggles or world ghosts.
+  Restore normal map visibility on returning to surface mode. Test overlapping
+  tunnels at the same X/Z, adjacent level boundaries and negative Y.
