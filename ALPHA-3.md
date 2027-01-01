@@ -28,3 +28,9 @@
   including width, fill or outline, modifiers and road offsets. Preview erased
   cells in red. Keep the tool selected and undo each erase in one step.
   Preserve right-click cancellation for active selections, paste and pending curves.
+- [ ] Add an optional "Show drafts on minimap" setting, off by default.
+  Respect layer visibility and cave-level filtering for the minimap's own view.
+- [ ] Add a master eye button on the main map to hide or restore all drafts
+  in one click. Keep the button accessible while hidden. Preserve individual
+  layer visibility and isolation. Remember both map settings independently
+  and leave in-world ghost visibility unchanged.
